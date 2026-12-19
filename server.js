@@ -22,6 +22,7 @@ try {
 
 const ROOT = path.join(__dirname, 'public');
 const CERT_DIR = path.join(__dirname, 'cert');
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.NOW_REGION);
 const HTTPS_PORT = Number(process.env.PORT) || 8443;
 const HTTP_PORT = Number(process.env.HTTP_PORT) || 8080;
 
@@ -159,6 +160,10 @@ function serveStatic(req, res) {
   }
   fs.stat(filePath, (err, st) => {
     if (err || !st.isFile()) {
+      if (IS_VERCEL && urlPath === '/index.html' && req.url !== '/index.html') {
+        res.writeHead(307, { Location: '/index.html' }).end();
+        return;
+      }
       res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found');
       return;
     }
@@ -170,6 +175,7 @@ function serveStatic(req, res) {
       'Cache-Control': stable ? 'public, max-age=604800' : 'no-store',
       'Accept-Ranges': 'bytes',
     };
+    const abortStream = () => (typeof res.destroy === 'function' ? res.destroy() : res.end());
     // Byte ranges: Safari only plays video that it can fetch in pieces.
     const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
     if (m && (m[1] || m[2])) {
@@ -181,12 +187,12 @@ function serveStatic(req, res) {
       }
       res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
       if (req.method === 'HEAD') { res.end(); return; }
-      fs.createReadStream(filePath, { start, end }).on('error', () => res.destroy()).pipe(res);
+      fs.createReadStream(filePath, { start, end }).on('error', abortStream).pipe(res);
       return;
     }
     res.writeHead(200, { ...headers, 'Content-Length': st.size });
     if (req.method === 'HEAD') { res.end(); return; }
-    fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+    fs.createReadStream(filePath).on('error', abortStream).pipe(res);
   });
 }
 
@@ -198,7 +204,9 @@ function serveStatic(req, res) {
 const peers = new Map(); // id -> { role, res }
 
 function push(res, obj) {
-  res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  try {
+    if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+  } catch (_) { /* disconnected */ }
 }
 
 function handleSignal(req, res, url) {
@@ -206,8 +214,10 @@ function handleSignal(req, res, url) {
     const role = ['phone', 'desktop'].includes(url.searchParams.get('role')) ? url.searchParams.get('role') : 'viewer';
     const id = (url.searchParams.get('id') || '').replace(/[^\w-]/g, '').slice(0, 40) || crypto.randomUUID();
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-    req.socket.setTimeout(0);
-    req.socket.setKeepAlive(true);
+    if (req.socket) {
+      if (typeof req.socket.setTimeout === 'function') req.socket.setTimeout(0);
+      if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true);
+    }
     const old = peers.get(id);
     if (old) old.res.end();
     peers.set(id, { role, res });
@@ -221,15 +231,29 @@ function handleSignal(req, res, url) {
       if (role === 'phone' && p.role === 'desktop') { push(res, { type: 'desktop-join', from: pid }); push(p.res, { type: 'phone-join', from: id }); }
     }
     console.log(`  [live] ${role} connected (${[...peers.values()].filter((p) => p.role === 'viewer').length} viewer(s))`);
-    const hb = setInterval(() => res.write(': hb\n\n'), 15000);
-    req.on('close', () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(hb);
       if (peers.get(id) && peers.get(id).res === res) {
         peers.delete(id);
         for (const p of peers.values()) push(p.res, { type: 'peer-leave', from: id, role });
         console.log(`  [live] ${role} left`);
       }
-    });
+    };
+    const hb = setInterval(() => {
+      try {
+        if (res.writableEnded || res.destroyed) cleanup();
+        else res.write(': hb\n\n');
+      } catch (_) {
+        cleanup();
+      }
+    }, 15000);
+    if (typeof hb.unref === 'function') hb.unref();
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
   }
 
@@ -272,7 +296,7 @@ function readBody(req, limit = 64 * 1024) {
   });
 }
 
-const isLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+const isLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket && req.socket.remoteAddress);
 
 // One long-lived PowerShell that knows the Windows mouse/keyboard functions.
 function inputHost() {
@@ -471,6 +495,11 @@ function runClaude(prompt, {
   tools = '', addDir = null, timeoutMs = 60000, system = JARVIS_SYSTEM, effort = 'low', extra = [], cwd = null, image = null,
 } = {}) {
   if (USE_API) return askApi(prompt, { system, effort, image, web: /WebSearch/.test(tools), maxTokens: effort === 'low' ? 2048 : 8192 });
+  if (IS_VERCEL) {
+    const err = new Error('ANTHROPIC_API_KEY is not configured');
+    err.code = 'ENOENT';
+    return Promise.reject(err);
+  }
   return new Promise((resolve, reject) => {
     const args = ['-p', '--model', JARVIS_MODEL, '--effort', effort, '--output-format', 'text',
       '--no-session-persistence', '--system-prompt', system, '--tools', tools, ...extra];
@@ -558,20 +587,22 @@ function startTask(goal, label) {
 // ---- Dashboard data: this PC's load, weather, projects, headlines --------------------------
 const dash = { cpu: 0, gpu: null, gpuMem: null, weather: null, news: [], newsAt: 0, weatherAt: 0 };
 let lastCpu = os.cpus();
-setInterval(() => {
-  const now = os.cpus();
-  let idle = 0;
-  let total = 0;
-  now.forEach((c, i) => {
-    const a = c.times;
-    const b = (lastCpu[i] || c).times;
-    const sum = (x) => x.user + x.nice + x.sys + x.idle + x.irq;
-    total += sum(a) - sum(b);
-    idle += a.idle - b.idle;
-  });
-  lastCpu = now;
-  if (total > 0) dash.cpu = Math.round(100 * (1 - idle / total));
-}, 2000).unref();
+if (!IS_VERCEL) {
+  setInterval(() => {
+    const now = os.cpus();
+    let idle = 0;
+    let total = 0;
+    now.forEach((c, i) => {
+      const a = c.times;
+      const b = (lastCpu[i] || c).times;
+      const sum = (x) => x.user + x.nice + x.sys + x.idle + x.irq;
+      total += sum(a) - sum(b);
+      idle += a.idle - b.idle;
+    });
+    lastCpu = now;
+    if (total > 0) dash.cpu = Math.round(100 * (1 - idle / total));
+  }, 2000).unref();
+}
 
 // GPU load and memory from Windows performance counters (any GPU vendor), sampled by one
 // long-running PowerShell, only while someone is looking at the dashboard.
@@ -604,7 +635,9 @@ function wantGpu() {
   });
   gpuProc.on('exit', () => { gpuProc = null; });
 }
-setInterval(() => { if (gpuProc && Date.now() - gpuWanted > 30e3) { gpuProc.kill(); gpuProc = null; } }, 10e3).unref();
+if (!IS_VERCEL && process.platform === 'win32') {
+  setInterval(() => { if (gpuProc && Date.now() - gpuWanted > 30e3) { gpuProc.kill(); gpuProc = null; } }, 10e3).unref();
+}
 
 const CITY = { name: process.env.JARVIS_CITY || 'London', lat: Number(process.env.JARVIS_LAT || 51.5072), lon: Number(process.env.JARVIS_LON || -0.1276) };
 function fetchText(u, timeout = 6000) {
@@ -642,6 +675,7 @@ async function refreshNews() {
 
 // Your projects: the folders next to this one, newest first.
 function projects() {
+  if (IS_VERCEL) return [{ name: 'NeoView VR', status: 'Running' }];
   const root = path.resolve(__dirname, '..');
   const here = path.basename(__dirname);
   let list = [];
@@ -663,10 +697,17 @@ function projects() {
   }));
 }
 
-function dashboard() {
+async function dashboard() {
   wantGpu();
-  refreshWeather();
-  refreshNews();
+  if (IS_VERCEL) {
+    const pending = [];
+    if (!dash.weather) pending.push(refreshWeather());
+    if (!dash.news.length) pending.push(refreshNews());
+    if (pending.length) await Promise.race([Promise.allSettled(pending), new Promise((r) => setTimeout(r, 2500))]);
+  } else {
+    refreshWeather();
+    refreshNews();
+  }
   const total = os.totalmem();
   return {
     pc: {
@@ -688,7 +729,7 @@ const ARC_MODELS = process.env.ARC_MODELS_DIR || path.join(os.homedir(), 'Deskto
 async function handleJarvis(req, res, url) {
   const json = (code, obj) => res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(obj));
   try {
-    if (req.method === 'GET' && url.pathname === '/jarvis/dash') return json(200, dashboard());
+    if (req.method === 'GET' && url.pathname === '/jarvis/dash') return json(200, await dashboard());
     // ARC: the user's own models (ARC's models/ folder), listed and streamed for the ARC app.
     if (req.method === 'GET' && url.pathname === '/jarvis/arc-models') {
       let files = [];
@@ -752,7 +793,7 @@ async function handleJarvis(req, res, url) {
     console.warn('  [jarvis]', err.message || err);
     // say what to do about it, in plain words (JARVIS speaks this)
     let say = null;
-    if (err.code === 'ENOENT') say = 'I need an Anthropic API key, sir. Put it in the .env file on the PC, then restart NeoView.';
+    if (err.code === 'ENOENT') say = IS_VERCEL ? 'I need an Anthropic API key, sir. Add ANTHROPIC_API_KEY in your Vercel environment variables.' : 'I need an Anthropic API key, sir. Put it in the .env file on the PC, then restart NeoView.';
     else if (err.status === 401 || err.status === 403) say = 'My API key was rejected, sir. Check the key in the .env file on the PC, then restart NeoView.';
     else if (err.status === 429) say = 'I\'m being rate limited, sir. Give me a moment and try again.';
     else if (err.status === 400 && /credit|billing|balance/i.test(String(err.message))) say = 'The API account is out of credit, sir. Add credit in the Anthropic console.';
@@ -819,31 +860,41 @@ function handleRec(req, res) {
   });
 }
 
-function handle(req, res) {
+async function handle(req, res) {
   let url;
   try { url = new URL(req.url, 'https://x'); } catch (_) { res.writeHead(400).end(); return; }
-  if (url.pathname.startsWith('/signal/')) handleSignal(req, res, url);
-  else if (url.pathname.startsWith('/pc/')) handlePc(req, res, url);
-  else if (url.pathname.startsWith('/jarvis')) handleJarvis(req, res, url);
-  else if (url.pathname === '/rec/mp4') handleRec(req, res);
-  else serveStatic(req, res);
+  try {
+    if (url.pathname.startsWith('/signal/')) handleSignal(req, res, url);
+    else if (url.pathname.startsWith('/pc/')) await handlePc(req, res, url);
+    else if (url.pathname.startsWith('/jarvis')) await handleJarvis(req, res, url);
+    else if (url.pathname === '/rec/mp4') handleRec(req, res);
+    else serveStatic(req, res);
+  } catch (err) {
+    console.error('  [server]', err);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Internal server error' }));
+    else if (!res.writableEnded) res.end();
+  }
 }
 
-const ips = localIPs();
-const creds = ensureCert(ips);
+module.exports = handle;
 
-https.createServer(creds, handle).listen(HTTPS_PORT, '0.0.0.0', () => {
-  console.log('\n  NeoView is running. On your phone (same Wi-Fi / hotspot), open in Safari:\n');
-  for (const ip of ips) console.log(`    https://${ip}:${HTTPS_PORT}`);
-  console.log(`\n  On this computer: https://localhost:${HTTPS_PORT}`);
-  console.log(`  Live view (for screen recording): https://localhost:${HTTPS_PORT}/live.html`);
-  console.log(USE_API ? '  JARVIS: using your Anthropic API key (.env)' : '  JARVIS: using the Claude Code CLI on this PC (or add ANTHROPIC_API_KEY to .env)');
-  console.log('\n  Safari will warn "This Connection Is Not Private" (self-signed certificate).');
-  console.log('  Tap "Show Details" -> "visit this website" -> "Visit Website". Then allow Camera + Motion.\n');
-});
+if (!IS_VERCEL && require.main === module) {
+  const ips = localIPs();
+  const creds = ensureCert(ips);
 
-// Plain-http helper: redirects http://IP:8080 to the https address.
-http.createServer((req, res) => {
-  const host = (req.headers.host || 'localhost').split(':')[0];
-  res.writeHead(302, { Location: `https://${host}:${HTTPS_PORT}${req.url}` }).end();
-}).listen(HTTP_PORT, '0.0.0.0').on('error', () => { /* port busy: skip the redirect helper */ });
+  https.createServer(creds, handle).listen(HTTPS_PORT, '0.0.0.0', () => {
+    console.log('\n  NeoView is running. On your phone (same Wi-Fi / hotspot), open in Safari:\n');
+    for (const ip of ips) console.log(`    https://${ip}:${HTTPS_PORT}`);
+    console.log(`\n  On this computer: https://localhost:${HTTPS_PORT}`);
+    console.log(`  Live view (for screen recording): https://localhost:${HTTPS_PORT}/live.html`);
+    console.log(USE_API ? '  JARVIS: using your Anthropic API key (.env)' : '  JARVIS: using the Claude Code CLI on this PC (or add ANTHROPIC_API_KEY to .env)');
+    console.log('\n  Safari will warn "This Connection Is Not Private" (self-signed certificate).');
+    console.log('  Tap "Show Details" -> "visit this website" -> "Visit Website". Then allow Camera + Motion.\n');
+  });
+
+  // Plain-http helper: redirects http://IP:8080 to the https address.
+  http.createServer((req, res) => {
+    const host = (req.headers.host || 'localhost').split(':')[0];
+    res.writeHead(302, { Location: `https://${host}:${HTTPS_PORT}${req.url}` }).end();
+  }).listen(HTTP_PORT, '0.0.0.0').on('error', () => { /* port busy: skip the redirect helper */ });
+}
